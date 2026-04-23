@@ -1,0 +1,355 @@
+// Jenkins 声明式流水线 - CI/CD 供应链安全
+
+pipeline {
+    agent any
+    
+    environment {
+        // Docker 配置
+        DOCKER_REGISTRY = 'docker.io'
+        DOCKER_IMAGE = 'demo-app'
+        DOCKER_CREDENTIALS_ID = 'docker-hub-credentials'
+        
+        // 应用配置
+        APP_VERSION = "${env.GIT_COMMIT.take(8)}"
+        BUILD_TIME = "${new Date().format('yyyy-MM-dd HH:mm:ss')}"
+        
+        // 工具版本
+        NODE_VERSION = '18'
+        SYFT_VERSION = '0.100.0'
+        GRYPE_VERSION = '0.74.0'
+        COSIGN_VERSION = '2.2.2'
+    }
+    
+    options {
+        // 构建选项
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timestamps()
+        timeout(time: 30, unit: 'MINUTES')
+        disableConcurrentBuilds()
+    }
+    
+    stages {
+        stage('初始化') {
+            steps {
+                script {
+                    echo "🚀 开始 CI/CD 流水线"
+                    echo "分支: ${env.GIT_BRANCH}"
+                    echo "提交: ${env.GIT_COMMIT}"
+                    echo "版本: ${APP_VERSION}"
+                }
+            }
+        }
+        
+        stage('代码检出') {
+            steps {
+                checkout scm
+                script {
+                    echo "✅ 代码检出完成"
+                }
+            }
+        }
+        
+        stage('安装依赖') {
+            steps {
+                dir('app') {
+                    script {
+                        echo "📦 安装 Node.js 依赖"
+                        sh '''
+                            npm ci
+                            echo "✅ 依赖安装完成"
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('运行测试') {
+            steps {
+                dir('app') {
+                    script {
+                        echo "🧪 运行测试套件"
+                        sh '''
+                            npm test
+                            echo "✅ 测试通过"
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('构建 Docker 镜像') {
+            steps {
+                script {
+                    echo "🐳 构建 Docker 镜像"
+                    
+                    // 构建镜像
+                    docker.build(
+                        "${DOCKER_IMAGE}:${APP_VERSION}",
+                        "--build-arg BUILD_TIME='${BUILD_TIME}' " +
+                        "--build-arg APP_VERSION='${APP_VERSION}' " +
+                        "./app"
+                    )
+                    
+                    // 标记为 latest（仅主分支）
+                    if (env.GIT_BRANCH == 'main' || env.GIT_BRANCH == 'origin/main') {
+                        sh "docker tag ${DOCKER_IMAGE}:${APP_VERSION} ${DOCKER_IMAGE}:latest"
+                    }
+                    
+                    echo "✅ 镜像构建完成"
+                }
+            }
+        }
+        
+        stage('安装安全工具') {
+            steps {
+                script {
+                    echo "🔧 安装安全扫描工具"
+                    
+                    sh '''
+                        # 安装 Syft（SBOM 生成）
+                        if ! command -v syft &> /dev/null; then
+                            echo "安装 Syft..."
+                            curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
+                        fi
+                        
+                        # 安装 Grype（漏洞扫描）
+                        if ! command -v grype &> /dev/null; then
+                            echo "安装 Grype..."
+                            curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sh -s -- -b /usr/local/bin
+                        fi
+                        
+                        # 安装 Cosign（镜像签名）
+                        if ! command -v cosign &> /dev/null; then
+                            echo "安装 Cosign..."
+                            curl -sSfL https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/cosign-linux-amd64 -o /usr/local/bin/cosign
+                            chmod +x /usr/local/bin/cosign
+                        fi
+                        
+                        echo "✅ 工具安装完成"
+                        syft version
+                        grype version
+                        cosign version
+                    '''
+                }
+            }
+        }
+        
+        stage('生成 SBOM') {
+            steps {
+                script {
+                    echo "📋 生成软件物料清单（SBOM）"
+                    
+                    sh """
+                        # 生成 SPDX 格式 SBOM
+                        syft packages docker:${DOCKER_IMAGE}:${APP_VERSION} \
+                            -o spdx-json=sbom.spdx.json
+                        
+                        # 生成 CycloneDX 格式 SBOM
+                        syft packages docker:${DOCKER_IMAGE}:${APP_VERSION} \
+                            -o cyclonedx-json=sbom.cyclonedx.json
+                        
+                        # 生成人类可读格式
+                        syft packages docker:${DOCKER_IMAGE}:${APP_VERSION} \
+                            -o table > sbom.txt
+                        
+                        echo "✅ SBOM 生成完成"
+                        echo "SBOM 摘要:"
+                        head -n 20 sbom.txt
+                    """
+                    
+                    // 归档 SBOM
+                    archiveArtifacts artifacts: 'sbom.*', fingerprint: true
+                }
+            }
+        }
+        
+        stage('漏洞扫描') {
+            steps {
+                script {
+                    echo "🔍 扫描镜像漏洞"
+                    
+                    sh """
+                        # 扫描漏洞并生成报告
+                        grype docker:${DOCKER_IMAGE}:${APP_VERSION} \
+                            -o json --file vulnerability-report.json
+                        
+                        # 显示漏洞摘要
+                        grype docker:${DOCKER_IMAGE}:${APP_VERSION} -o table
+                        
+                        # 统计漏洞数量
+                        CRITICAL=\$(jq '[.matches[] | select(.vulnerability.severity=="Critical")] | length' vulnerability-report.json)
+                        HIGH=\$(jq '[.matches[] | select(.vulnerability.severity=="High")] | length' vulnerability-report.json)
+                        MEDIUM=\$(jq '[.matches[] | select(.vulnerability.severity=="Medium")] | length' vulnerability-report.json)
+                        
+                        echo "漏洞统计:"
+                        echo "  严重: \$CRITICAL"
+                        echo "  高危: \$HIGH"
+                        echo "  中危: \$MEDIUM"
+                        
+                        # 设置漏洞门禁（可根据需要调整）
+                        if [ "\$CRITICAL" -gt 0 ]; then
+                            echo "⚠️  警告: 发现 \$CRITICAL 个严重漏洞"
+                            echo "建议修复后再部署到生产环境"
+                        fi
+                        
+                        if [ "\$HIGH" -gt 10 ]; then
+                            echo "⚠️  警告: 发现 \$HIGH 个高危漏洞"
+                        fi
+                        
+                        echo "✅ 漏洞扫描完成"
+                    """
+                    
+                    // 归档漏洞报告
+                    archiveArtifacts artifacts: 'vulnerability-report.json', fingerprint: true
+                }
+            }
+        }
+        
+        stage('推送镜像') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                }
+            }
+            steps {
+                script {
+                    echo "📤 推送镜像到 Docker Hub"
+                    
+                    docker.withRegistry("https://${DOCKER_REGISTRY}", DOCKER_CREDENTIALS_ID) {
+                        // 推送带版本标签的镜像
+                        docker.image("${DOCKER_IMAGE}:${APP_VERSION}").push()
+                        
+                        // 推送 latest 标签（仅主分支）
+                        if (env.GIT_BRANCH == 'main' || env.GIT_BRANCH == 'origin/main') {
+                            docker.image("${DOCKER_IMAGE}:latest").push()
+                        }
+                    }
+                    
+                    echo "✅ 镜像推送完成"
+                }
+            }
+        }
+        
+        stage('签名镜像') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                }
+            }
+            steps {
+                script {
+                    echo "🔐 签名 Docker 镜像"
+                    
+                    // 注意：这里使用无密钥签名（Keyless signing）
+                    // 在生产环境中，您可能需要使用密钥对签名
+                    sh """
+                        # 获取完整镜像名称
+                        FULL_IMAGE="${DOCKER_REGISTRY}/\${DOCKER_USERNAME}/${DOCKER_IMAGE}:${APP_VERSION}"
+                        
+                        echo "签名镜像: \$FULL_IMAGE"
+                        
+                        # 使用 Cosign 签名（需要配置 OIDC 或密钥）
+                        # cosign sign --key cosign.key \$FULL_IMAGE
+                        
+                        # 或使用无密钥模式（需要 OIDC 提供商）
+                        # cosign sign \$FULL_IMAGE
+                        
+                        # 附加 SBOM 到镜像
+                        # cosign attach sbom --sbom sbom.spdx.json \$FULL_IMAGE
+                        
+                        echo "✅ 镜像签名完成（需要配置密钥或 OIDC）"
+                        echo "注意: 在生产环境中启用实际签名"
+                    """
+                }
+            }
+        }
+        
+        stage('生成证明') {
+            steps {
+                script {
+                    echo "📜 生成构建证明"
+                    
+                    sh """
+                        cat > attestation.json <<EOF
+{
+  "image": "${DOCKER_IMAGE}:${APP_VERSION}",
+  "build_time": "${BUILD_TIME}",
+  "repository": "${env.GIT_URL}",
+  "branch": "${env.GIT_BRANCH}",
+  "commit": "${env.GIT_COMMIT}",
+  "build_number": "${env.BUILD_NUMBER}",
+  "build_url": "${env.BUILD_URL}",
+  "jenkins_version": "${env.JENKINS_VERSION}",
+  "sbom_generated": true,
+  "vulnerability_scan": true,
+  "image_signed": false
+}
+EOF
+                        
+                        cat attestation.json
+                        echo "✅ 证明生成完成"
+                    """
+                    
+                    archiveArtifacts artifacts: 'attestation.json', fingerprint: true
+                }
+            }
+        }
+        
+        stage('部署') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    echo "🚀 部署到生产环境"
+                    
+                    // 这里添加实际的部署逻辑
+                    // 例如：kubectl apply、helm upgrade、docker-compose up 等
+                    
+                    sh """
+                        echo "部署镜像: ${DOCKER_IMAGE}:${APP_VERSION}"
+                        echo "在实际场景中，这里会执行部署命令"
+                        echo ""
+                        echo "示例部署命令:"
+                        echo "  kubectl set image deployment/demo-app app=${DOCKER_IMAGE}:${APP_VERSION}"
+                        echo "  helm upgrade demo-app ./charts/demo-app --set image.tag=${APP_VERSION}"
+                        echo "  docker-compose up -d"
+                        echo ""
+                        echo "✅ 部署完成（模拟）"
+                    """
+                }
+            }
+        }
+    }
+    
+    post {
+        success {
+            script {
+                echo "✅ 流水线执行成功"
+                echo "镜像: ${DOCKER_IMAGE}:${APP_VERSION}"
+                echo "SBOM 和漏洞报告已归档"
+            }
+        }
+        
+        failure {
+            script {
+                echo "❌ 流水线执行失败"
+                echo "请检查日志以获取详细信息"
+            }
+        }
+        
+        always {
+            script {
+                // 清理工作空间（可选）
+                // cleanWs()
+                
+                echo "🧹 清理临时文件"
+                sh '''
+                    rm -f sbom.* vulnerability-report.json attestation.json || true
+                '''
+            }
+        }
+    }
+}

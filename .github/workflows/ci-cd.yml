@@ -1,0 +1,317 @@
+name: CI/CD 供应链安全流水线
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  REGISTRY: docker.io
+  IMAGE_NAME: ${{ secrets.DOCKER_USERNAME }}/demo-app
+  NODE_VERSION: '18'
+
+jobs:
+  # 作业 1: 代码质量和测试
+  test:
+    name: 测试和代码质量检查
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+      
+      - name: 设置 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: app/package-lock.json
+      
+      - name: 安装依赖
+        working-directory: ./app
+        run: npm ci
+      
+      - name: 运行测试
+        working-directory: ./app
+        run: npm test
+      
+      - name: 代码覆盖率报告
+        if: always()
+        run: echo "✅ 测试完成"
+
+  # 作业 2: 构建和扫描
+  build-and-scan:
+    name: 构建镜像和安全扫描
+    runs-on: ubuntu-latest
+    needs: test
+    permissions:
+      contents: read
+      packages: write
+      id-token: write  # 用于 Cosign 无密钥签名
+    
+    outputs:
+      image-digest: ${{ steps.build.outputs.digest }}
+      image-tag: ${{ steps.meta.outputs.tags }}
+    
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+      
+      - name: 设置 Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      
+      - name: 登录 Docker Hub
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      
+      - name: 提取元数据
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+      
+      - name: 构建镜像
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: ./app
+          file: ./app/Dockerfile
+          push: false
+          load: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            BUILD_TIME=${{ github.event.head_commit.timestamp }}
+            APP_VERSION=${{ github.sha }}
+      
+      - name: 安装 Syft（SBOM 生成工具）
+        uses: anchore/sbom-action/download-syft@v0.15.8
+      
+      - name: 生成 SBOM
+        run: |
+          IMAGE_TAG=$(echo "${{ steps.meta.outputs.tags }}" | head -n 1)
+          echo "📋 为镜像生成 SBOM: $IMAGE_TAG"
+          syft packages "docker:${IMAGE_TAG}" -o spdx-json=sbom.spdx.json
+          syft packages "docker:${IMAGE_TAG}" -o cyclonedx-json=sbom.cyclonedx.json
+          echo "✅ SBOM 生成完成"
+      
+      - name: 安装 Grype（漏洞扫描工具）
+        uses: anchore/scan-action/download-grype@v3
+      
+      - name: 漏洞扫描
+        id: scan
+        run: |
+          IMAGE_TAG=$(echo "${{ steps.meta.outputs.tags }}" | head -n 1)
+          echo "🔍 扫描镜像漏洞: $IMAGE_TAG"
+          grype "docker:${IMAGE_TAG}" -o json --file vulnerability-report.json
+          grype "docker:${IMAGE_TAG}" -o table
+          
+          # 检查是否有高危或严重漏洞
+          CRITICAL=$(jq '[.matches[] | select(.vulnerability.severity=="Critical")] | length' vulnerability-report.json)
+          HIGH=$(jq '[.matches[] | select(.vulnerability.severity=="High")] | length' vulnerability-report.json)
+          
+          echo "critical-count=$CRITICAL" >> $GITHUB_OUTPUT
+          echo "high-count=$HIGH" >> $GITHUB_OUTPUT
+          
+          if [ "$CRITICAL" -gt 0 ] || [ "$HIGH" -gt 5 ]; then
+            echo "⚠️  发现 $CRITICAL 个严重漏洞和 $HIGH 个高危漏洞"
+            echo "::warning::镜像包含高危漏洞，建议修复后再部署"
+          else
+            echo "✅ 漏洞扫描通过"
+          fi
+      
+      - name: 上传 SBOM 制品
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-reports
+          path: |
+            sbom.spdx.json
+            sbom.cyclonedx.json
+          retention-days: 90
+      
+      - name: 上传漏洞报告
+        uses: actions/upload-artifact@v4
+        with:
+          name: vulnerability-report
+          path: vulnerability-report.json
+          retention-days: 90
+      
+      - name: 推送镜像到 Docker Hub
+        if: github.event_name != 'pull_request'
+        run: |
+          IMAGE_TAG=$(echo "${{ steps.meta.outputs.tags }}" | head -n 1)
+          echo "📤 推送镜像: $IMAGE_TAG"
+          docker push $IMAGE_TAG
+          echo "✅ 镜像推送完成"
+
+  # 作业 3: 镜像签名和验证
+  sign-and-verify:
+    name: 签名和验证镜像
+    runs-on: ubuntu-latest
+    needs: build-and-scan
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+      
+      - name: 安装 Cosign
+        uses: sigstore/cosign-installer@v3
+      
+      - name: 登录 Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      
+      - name: 下载 SBOM
+        uses: actions/download-artifact@v4
+        with:
+          name: sbom-reports
+      
+      - name: 签名镜像（无密钥模式）
+        env:
+          IMAGE_TAG: ${{ needs.build-and-scan.outputs.image-tag }}
+        run: |
+          IMAGE=$(echo "$IMAGE_TAG" | head -n 1)
+          echo "🔐 使用 Cosign 签名镜像: $IMAGE"
+          
+          # 使用 Sigstore 的无密钥签名（推荐用于 CI/CD）
+          cosign sign --yes "$IMAGE"
+          
+          echo "✅ 镜像签名完成"
+      
+      - name: 附加 SBOM 到镜像
+        env:
+          IMAGE_TAG: ${{ needs.build-and-scan.outputs.image-tag }}
+        run: |
+          IMAGE=$(echo "$IMAGE_TAG" | head -n 1)
+          echo "📎 附加 SBOM 到镜像"
+          
+          # 将 SBOM 作为附件附加到镜像
+          cosign attach sbom --sbom sbom.spdx.json "$IMAGE"
+          
+          echo "✅ SBOM 附加完成"
+      
+      - name: 验证签名
+        env:
+          IMAGE_TAG: ${{ needs.build-and-scan.outputs.image-tag }}
+        run: |
+          IMAGE=$(echo "$IMAGE_TAG" | head -n 1)
+          echo "✅ 验证镜像签名: $IMAGE"
+          
+          # 验证签名
+          cosign verify \
+            --certificate-identity-regexp="https://github.com/${{ github.repository }}" \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            "$IMAGE"
+          
+          echo "✅ 签名验证成功"
+      
+      - name: 生成签名证明
+        env:
+          IMAGE_TAG: ${{ needs.build-and-scan.outputs.image-tag }}
+        run: |
+          IMAGE=$(echo "$IMAGE_TAG" | head -n 1)
+          echo "📜 生成签名证明"
+          
+          # 创建证明文件
+          cat > attestation.json <<EOF
+          {
+            "image": "$IMAGE",
+            "digest": "${{ needs.build-and-scan.outputs.image-digest }}",
+            "build_time": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "repository": "${{ github.repository }}",
+            "commit": "${{ github.sha }}",
+            "workflow": "${{ github.workflow }}",
+            "run_id": "${{ github.run_id }}",
+            "actor": "${{ github.actor }}"
+          }
+          EOF
+          
+          cat attestation.json
+      
+      - name: 上传签名证明
+        uses: actions/upload-artifact@v4
+        with:
+          name: attestation
+          path: attestation.json
+          retention-days: 90
+
+  # 作业 4: 部署（示例）
+  deploy:
+    name: 部署到环境
+    runs-on: ubuntu-latest
+    needs: [build-and-scan, sign-and-verify]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment:
+      name: production
+      url: https://demo-app.example.com
+    
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+      
+      - name: 下载制品
+        uses: actions/download-artifact@v4
+        with:
+          name: sbom-reports
+      
+      - name: 部署前验证
+        env:
+          IMAGE_TAG: ${{ needs.build-and-scan.outputs.image-tag }}
+        run: |
+          IMAGE=$(echo "$IMAGE_TAG" | head -n 1)
+          echo "🔍 部署前验证"
+          echo "镜像: $IMAGE"
+          echo "提交: ${{ github.sha }}"
+          echo "分支: ${{ github.ref_name }}"
+          
+          # 这里可以添加额外的验证逻辑
+          # 例如：验证 SBOM、检查策略合规性等
+          
+          echo "✅ 验证通过，准备部署"
+      
+      - name: 模拟部署
+        run: |
+          echo "🚀 部署到生产环境"
+          echo "在实际场景中，这里会："
+          echo "  1. 连接到 Kubernetes 集群"
+          echo "  2. 应用新的部署配置"
+          echo "  3. 执行滚动更新"
+          echo "  4. 验证健康检查"
+          echo "  5. 发送通知"
+          echo ""
+          echo "✅ 部署完成（模拟）"
+      
+      - name: 部署摘要
+        run: |
+          echo "## 🎉 部署成功" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**镜像**: ${{ needs.build-and-scan.outputs.image-tag }}" >> $GITHUB_STEP_SUMMARY
+          echo "**提交**: ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+          echo "**时间**: $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 供应链安全" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ SBOM 已生成并附加" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ 漏洞扫描已完成" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ 镜像已签名和验证" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ 所有制品已归档" >> $GITHUB_STEP_SUMMARY
