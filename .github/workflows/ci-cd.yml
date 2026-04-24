@@ -2,9 +2,9 @@ name: CI/CD 供应链安全流水线
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [ main-bk, develop-bk ]
   pull_request:
-    branches: [ main ]
+    branches: [ main-bk ]
   workflow_dispatch:
 
 env:
